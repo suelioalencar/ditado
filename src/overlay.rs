@@ -102,6 +102,8 @@ pub struct Overlay {
     level: f32,
     ticks: u32,
     pub visible: bool,
+    /// Só microfone e ondas: o texto já aparece no campo do usuário.
+    pub compact: bool,
 }
 
 /// Janela e mensagem que recebem o clique na pílula.
@@ -169,6 +171,7 @@ impl Overlay {
             level: 0.0,
             ticks: 0,
             visible: false,
+            compact: true,
         })
     }
 
@@ -279,14 +282,23 @@ impl Overlay {
         v * self.scale
     }
 
+    fn small(&self) -> bool {
+        self.compact && !matches!(self.view, View::Message(_))
+    }
+
     fn draw(&mut self, rms: f32) {
+        let Some(surface) = self.render(rms) else {
+            return;
+        };
+        self.present(&surface);
+    }
+
+    fn render(&mut self, rms: f32) -> Option<Surface> {
         let db = 20.0 * rms.max(1e-6).log10();
         let target = ((db + 55.0) / 40.0).clamp(0.0, 1.0);
         self.level += (target - self.level) * if target > self.level { 0.6 } else { 0.18 };
 
-        let Some(measure) = Surface::new(1, 1) else {
-            return;
-        };
+        let measure = Surface::new(1, 1)?;
         // SAFETY: DC válido com a nossa fonte.
         unsafe {
             SelectObject(measure.dc, self.font.into());
@@ -302,11 +314,13 @@ impl Overlay {
         };
 
         let margin = self.px(16.0).ceil();
-        let height = self.px(52.0).round();
+        let small = self.small();
+        let height = self.px(if small { 36.0 } else { 52.0 }).round();
         let icon = self.px(62.0).round(); // onde o texto começa
         let pad = self.px(22.0).round();
         let max = (self.work.right - self.work.left) as f32 - 2.0 * margin;
         let (text, color, width) = match &self.view {
+            _ if small => (String::new(), TEXT, self.px(86.0)),
             View::Listening(t) if t.is_empty() => ("Ouvindo…".to_string(), DIM, self.px(470.0)),
             View::Listening(t) => (t.clone(), TEXT, self.px(470.0)),
             View::Transcribing => (
@@ -325,9 +339,7 @@ impl Overlay {
             (width + 2.0 * margin) as i32,
             (height + 2.0 * margin) as i32,
         );
-        let (Some(mut surface), Some(mut mask)) = (Surface::new(w, h), Surface::new(w, h)) else {
-            return;
-        };
+        let (mut surface, mut mask) = (Surface::new(w, h)?, Surface::new(w, h)?);
         // Texto branco sobre preto: o brilho de cada pixel é a cobertura antisserrilhada.
         let units: Vec<u16> = text.encode_utf16().collect();
         // SAFETY: DC válido; GdiFlush antes de ler os pixels.
@@ -370,11 +382,37 @@ impl Overlay {
                 let d = round_box(x - sx, y - sy, hw, hh, hw.min(hh));
                 px.over(c, a * (0.5 - d).clamp(0.0, 1.0));
             }
+            if small {
+                let m = self.microphone(x - margin - self.px(22.0), y - cy);
+                px.over(TEXT, m);
+            }
             let t = (coverage[i] & 0xFF) as f32 / 255.0;
             px.over(color, t * inside);
             *out = px.pack();
         }
+        Some(surface)
+    }
 
+    /// Cobertura do ícone de microfone, com a origem no centro dele.
+    fn microphone(&self, x: f32, y: f32) -> f32 {
+        let p = |v: f32| self.px(v);
+        let fill = |d: f32| (0.5 - d).clamp(0.0, 1.0);
+        let body = round_box(x, y + p(2.6), p(2.9), p(5.4), p(2.9));
+        // suporte em U: meia circunferência com pontas retas
+        let (cy, r, half) = (y - p(0.4), p(5.4), p(0.75));
+        let cradle = if cy >= 0.0 {
+            (x.hypot(cy) - r).abs() - half
+        } else {
+            ((x.abs() - r).abs() - half).max(-cy - p(1.2))
+        };
+        let stem = round_box(x, y - p(7.0), half, p(1.6), half);
+        let base = round_box(x, y - p(8.6), p(3.0), half, half);
+        fill(body).max(fill(cradle)).max(fill(stem)).max(fill(base))
+    }
+
+    fn present(&self, surface: &Surface) {
+        let (w, h) = (surface.width, surface.height);
+        let margin = self.px(16.0).ceil();
         let position = POINT {
             x: self.work.left + ((self.work.right - self.work.left) - w) / 2,
             y: self.work.bottom - h - (self.px(20.0) - margin / 2.0) as i32,
@@ -406,7 +444,9 @@ impl Overlay {
     /// Indicador à esquerda: (centro x, centro y, meia largura, meia altura, cor, opacidade).
     fn shapes(&self, margin: f32, height: f32) -> Vec<Shape> {
         let cy = margin + height / 2.0;
-        let left = margin + self.px(22.0);
+        let small = self.small();
+        let left = margin + self.px(if small { 40.0 } else { 22.0 });
+        let reach = if small { 8.5 } else { 11.0 };
         let t = self.ticks as f32 * 0.033;
         match self.view {
             View::Listening(_) => [0.45, 0.75, 1.0, 0.7, 0.5]
@@ -414,7 +454,7 @@ impl Overlay {
                 .enumerate()
                 .map(|(i, &weight)| {
                     let wobble = 0.8 + 0.2 * (t * 11.0 + i as f32 * 1.7).sin();
-                    let half = self.px(2.0 + 11.0 * self.level * weight * wobble);
+                    let half = self.px(2.0 + reach * self.level * weight * wobble);
                     (
                         left + self.px(i as f32 * 6.5),
                         cy,
@@ -506,6 +546,61 @@ pub fn tail(text: &str, fits: impl Fn(&str) -> bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Com DITADO_TEST_IMG, grava a pílula em BMP para conferência, sem abrir janela.
+    #[test]
+    fn compact_pill_has_no_text() {
+        let mut o = Overlay {
+            hwnd: HWND::default(),
+            view: View::Listening("texto que não deve aparecer".into()),
+            scale: 2.0,
+            work: RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            },
+            font: HFONT::default(),
+            level: 0.0,
+            ticks: 5,
+            visible: false,
+            compact: true,
+        };
+        o.set_font();
+        for (name, rms, transcribing) in [
+            ("fala", 0.12, false),
+            ("quieto", 0.0, false),
+            ("fim", 0.0, true),
+        ] {
+            if transcribing {
+                o.view = View::Transcribing;
+            }
+            o.level = 0.0;
+            for _ in 0..12 {
+                o.render(rms);
+            }
+            let mut s = o.render(rms).unwrap();
+            assert_eq!(s.width, (86 + 32) * 2);
+            let (w, h) = (s.width, s.height);
+            if let Some(dir) = std::env::var_os("DITADO_TEST_IMG") {
+                let mut f = b"BM".to_vec();
+                for v in [54 + w * h * 4, 0, 54, 40, w, -h] {
+                    f.extend(v.to_le_bytes());
+                }
+                f.extend([1, 0, 32, 0]);
+                f.extend([0; 24]);
+                for p in s.pixels() {
+                    // sobre cinza médio, para enxergar a sombra
+                    let a = 255 - (*p >> 24);
+                    for shift in [0, 8, 16] {
+                        f.push((((*p >> shift) & 255) + 90 * a / 255) as u8);
+                    }
+                    f.push(255);
+                }
+                std::fs::write(std::path::Path::new(&dir).join(format!("{name}.bmp")), f).unwrap();
+            }
+        }
+    }
 
     #[test]
     fn tail_keeps_newest_words() {

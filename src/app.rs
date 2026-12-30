@@ -295,6 +295,7 @@ impl App {
         }
         self.tray.set_recording(true);
         self.kill(TIMER_HIDE);
+        self.overlay.compact = self.live_mode();
         self.overlay.show(target, View::Listening(String::new()));
         self.timer(TIMER_FRAME, 33);
         self.timer(TIMER_LIMIT, MAX_RECORDING_MS);
@@ -506,11 +507,11 @@ impl App {
                         inject::wait_modifiers(Duration::from_secs(2));
                         let done = self.live.update(&text);
                         inject::set_clipboard(self.hwnd, Some(text.trim_end()), false);
-                        self.message(if done {
-                            "Texto inserido e copiado"
+                        if done {
+                            self.hide_overlay();
                         } else {
-                            "Texto completo copiado, use Ctrl+V"
-                        });
+                            self.message("Texto completo copiado, use Ctrl+V");
+                        }
                         continue;
                     }
                     let paste = self.config.insercao == Mode::Colar;
