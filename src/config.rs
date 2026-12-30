@@ -43,6 +43,8 @@ pub struct Config {
     pub atalho: String,
     pub atalho_openlogi: String,
     pub threads: usize,
+    /// Centro da barra em fração da tela (x, y); ausente = embaixo, no meio.
+    pub posicao: Option<[f32; 2]>,
     pub vinculos_openlogi: Vec<Link>,
 }
 
@@ -58,6 +60,7 @@ impl Default for Config {
             atalho: "Ctrl+Alt+Space".into(),
             atalho_openlogi: "F20".into(),
             threads: 4,
+            posicao: None,
             vinculos_openlogi: Vec::new(),
         }
     }

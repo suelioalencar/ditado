@@ -25,6 +25,7 @@ Em um botão do mouse, segure para falar e solte para inserir. O Ditado faz back
 
 - Clique no ícone da bandeja para começar e parar.
 - `Ctrl+Alt+Espaço`: toque para começar e parar, ou segure para falar.
+- Arraste a barra do microfone para onde quiser; ela lembra o lugar. Um clique nela encerra o ditado.
 - `Esc` cancela a gravação.
 - Clique com o botão direito no ícone para escolher idioma, microfone, modo de inserção e início com o Windows (desligado por padrão).
 

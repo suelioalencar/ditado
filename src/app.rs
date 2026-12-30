@@ -47,6 +47,7 @@ const CLASS: PCWSTR = w!("DitadoJanela");
 const WM_COMMAND_IN: u32 = WM_APP + 2;
 const WM_EVENTS: u32 = WM_APP + 3;
 const WM_OVERLAY_CLICK: u32 = WM_APP + 4;
+const WM_OVERLAY_DROP: u32 = WM_APP + 5;
 /// Marca as mensagens WM_COPYDATA que são nossas.
 const COPYDATA_MAGIC: usize = 0x4449_5441;
 
@@ -296,6 +297,7 @@ impl App {
         self.tray.set_recording(true);
         self.kill(TIMER_HIDE);
         self.overlay.compact = self.live_mode();
+        self.overlay.place = self.config.posicao;
         self.overlay.show(target, View::Listening(String::new()));
         self.timer(TIMER_FRAME, 33);
         self.timer(TIMER_LIMIT, MAX_RECORDING_MS);
@@ -420,7 +422,9 @@ impl App {
                 self.overlay
                     .tick(f32::from_bits(self.level.load(Ordering::Relaxed)));
                 let ours: Vec<u16> = self.chords.iter().flatten().map(|c| c.vk).collect();
-                self.live.watch(&ours);
+                if !overlay::dragging() {
+                    self.live.watch(&ours);
+                }
                 // Segurando a tecla quem decide é o usuário; travado, o silêncio encerra.
                 if matches!(self.phase, Phase::Recording { .. })
                     && self.hybrid.state == hotkey::State::Latched
@@ -614,6 +618,7 @@ enum Choice {
     Insertion(Mode),
     Live,
     CopyLast,
+    ResetPlace,
     Link(String, Target),
     Unlink,
     Autostart,
@@ -751,6 +756,11 @@ fn show_menu() {
             autostart::enabled(),
             Choice::Autostart,
         ),
+        item(
+            "Barra na posição padrão",
+            config.posicao.is_none(),
+            Choice::ResetPlace,
+        ),
         item("Abrir configuração", false, Choice::OpenConfig),
         Node::Separator,
         item("Sair", false, Choice::Exit),
@@ -779,6 +789,10 @@ fn choose(choice: Choice) {
         Choice::Mic(name) => save(|c| c.microfone = name),
         Choice::Insertion(mode) => save(|c| c.insercao = mode),
         Choice::Live => save(|c| c.ao_vivo = !c.ao_vivo),
+        Choice::ResetPlace => {
+            save(|c| c.posicao = None);
+            with(|a| a.overlay.place = None);
+        }
         Choice::CopyLast => {
             with(|a| {
                 if !inject::set_clipboard(a.hwnd, Some(&a.last_text), false) {
@@ -918,6 +932,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             with(|a| a.on_timer(wparam.0));
         }
         WM_EVENTS => deliver_pending(),
+        WM_OVERLAY_DROP => {
+            if let Some(Some(at)) = with(|a| a.overlay.dropped()) {
+                save(|c| c.posicao = Some(at));
+            }
+        }
         WM_OVERLAY_CLICK => {
             with(|a| a.stop(Source::Command));
         }
@@ -1086,7 +1105,7 @@ pub fn run() -> windows::core::Result<()> {
     let mut app = App {
         hwnd,
         tray: Tray::new(instance, hwnd),
-        overlay: overlay::Overlay::new(instance, hwnd, WM_OVERLAY_CLICK)?,
+        overlay: overlay::Overlay::new(instance, hwnd, WM_OVERLAY_CLICK, WM_OVERLAY_DROP)?,
         config,
         phase: Phase::Idle,
         hybrid: Hybrid::default(),

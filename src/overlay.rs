@@ -1,5 +1,6 @@
 //! Pílula na base da tela: janela em camadas que nunca recebe foco; um clique encerra o ditado.
 
+use std::cell::Cell;
 use std::sync::OnceLock;
 
 use windows::Win32::Foundation::{
@@ -9,16 +10,18 @@ use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER,
     BLENDFUNCTION, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW,
     DEFAULT_CHARSET, DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, GetMonitorInfoW,
-    GetTextExtentPoint32W, GetTextFaceW, HBITMAP, HDC, HFONT, MONITOR_DEFAULTTOPRIMARY,
+    GetTextExtentPoint32W, GetTextFaceW, HBITMAP, HDC, HFONT, HMONITOR, MONITOR_DEFAULTTOPRIMARY,
     MONITORINFO, MonitorFromWindow, OUT_TT_PRECIS, SelectObject, SetBkMode, SetTextColor,
     TRANSPARENT, TextOutW,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, HWND_TOPMOST, IDC_HAND, LoadCursorW, MA_NOACTIVATE,
-    PostMessageW, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SetWindowPos, ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    CreateWindowExW, DefWindowProcW, GetCursorPos, GetWindowRect, HWND_TOPMOST, IDC_HAND,
+    LoadCursorW, MA_NOACTIVATE, PostMessageW, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, ShowWindow, ULW_ALPHA,
+    UpdateLayeredWindow, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+    WM_MOUSEMOVE, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
@@ -104,28 +107,154 @@ pub struct Overlay {
     pub visible: bool,
     /// Só microfone e ondas: o texto já aparece no campo do usuário.
     pub compact: bool,
+    /// Onde o usuário deixou o centro da pílula, em fração da área útil; `None` é o padrão.
+    pub place: Option<[f32; 2]>,
 }
 
-/// Janela e mensagem que recebem o clique na pílula.
-static CLICK: OnceLock<(isize, u32)> = OnceLock::new();
+/// Janela dona e as mensagens de clique e de fim de arraste.
+static OWNER: OnceLock<(isize, u32, u32)> = OnceLock::new();
+
+#[derive(Clone, Copy)]
+struct Drag {
+    /// Cursor e canto da janela quando o botão desceu.
+    cursor: POINT,
+    corner: POINT,
+    moved: bool,
+}
+
+thread_local! {
+    static DRAG: Cell<Option<Drag>> = const { Cell::new(None) };
+}
+
+/// O botão desceu na pílula e ainda não tratamos o fim disso.
+pub fn dragging() -> bool {
+    DRAG.get().is_some()
+}
+
+fn notify(message: impl Fn(&(isize, u32, u32)) -> u32) {
+    if let Some(owner) = OWNER.get() {
+        // SAFETY: publicar numa janela que talvez já não exista é inofensivo.
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(owner.0 as *mut _)),
+                message(owner),
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+}
+
+fn cursor() -> POINT {
+    let mut p = POINT::default();
+    // SAFETY: ponteiro válido.
+    unsafe {
+        let _ = GetCursorPos(&mut p);
+    }
+    p
+}
+
+fn bounds(h: HWND) -> RECT {
+    let mut r = RECT::default();
+    // SAFETY: ponteiro válido.
+    unsafe {
+        let _ = GetWindowRect(h, &mut r);
+    }
+    r
+}
 
 unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
-        WM_LBUTTONUP => {
-            if let Some(&(owner, message)) = CLICK.get() {
-                // SAFETY: publicar numa janela que talvez já não exista é inofensivo.
-                unsafe {
-                    let _ =
-                        PostMessageW(Some(HWND(owner as *mut _)), message, WPARAM(0), LPARAM(0));
+        WM_LBUTTONDOWN => {
+            let r = bounds(h);
+            DRAG.set(Some(Drag {
+                cursor: cursor(),
+                corner: POINT {
+                    x: r.left,
+                    y: r.top,
+                },
+                moved: false,
+            }));
+            // SAFETY: nossa janela.
+            unsafe { SetCapture(h) };
+        }
+        WM_MOUSEMOVE => {
+            if let Some(mut d) = DRAG.get() {
+                let now = cursor();
+                let (dx, dy) = (now.x - d.cursor.x, now.y - d.cursor.y);
+                d.moved |= dx.abs().max(dy.abs()) > 5;
+                DRAG.set(Some(d));
+                if d.moved {
+                    // SAFETY: nossa janela.
+                    unsafe {
+                        let _ = SetWindowPos(
+                            h,
+                            None,
+                            d.corner.x + dx,
+                            d.corner.y + dy,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
                 }
             }
-            return LRESULT(0);
         }
-        _ => {}
+        WM_LBUTTONUP => {
+            if let Some(d) = DRAG.get() {
+                if d.moved {
+                    // `dropped` encerra o arraste; até lá a animação não mexe na posição
+                    notify(|o| o.2);
+                } else {
+                    DRAG.set(None);
+                    notify(|o| o.1);
+                }
+                // SAFETY: sem pré-condições.
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+            }
+        }
+        // o Windows tirou o mouse de nós no meio do arraste
+        WM_CAPTURECHANGED => {
+            if let Some(d) = DRAG.get() {
+                if d.moved {
+                    notify(|o| o.2);
+                } else {
+                    DRAG.set(None);
+                }
+            }
+        }
+        // SAFETY: repasse padrão.
+        _ => return unsafe { DefWindowProcW(h, msg, w, l) },
     }
-    // SAFETY: repasse padrão.
-    unsafe { DefWindowProcW(h, msg, w, l) }
+    LRESULT(0)
+}
+
+/// Canto de uma janela `size` cujo centro fica na fração `at` da área útil. A borda
+/// transparente (`margin`) pode passar do limite; a pílula, não.
+fn corner(work: RECT, size: (i32, i32), at: [f32; 2], margin: i32) -> POINT {
+    let axis = |low: i32, high: i32, size: i32, f: f32| {
+        let center = low as f32 + (high - low) as f32 * f;
+        let first = low - margin;
+        (center.round() as i32 - size / 2).clamp(first, (high - size + margin).max(first))
+    };
+    POINT {
+        x: axis(work.left, work.right, size.0, at[0]),
+        y: axis(work.top, work.bottom, size.1, at[1]),
+    }
+}
+
+/// Inverso de `corner`: a fração da área útil em que está o centro de `r`.
+fn fraction(work: RECT, r: RECT) -> [f32; 2] {
+    let axis = |low: i32, high: i32, a: i32, b: i32| {
+        (((a + b) / 2 - low) as f32 / (high - low).max(1) as f32).clamp(0.0, 1.0)
+    };
+    [
+        axis(work.left, work.right, r.left, r.right),
+        axis(work.top, work.bottom, r.top, r.bottom),
+    ]
 }
 
 const BG: (u8, u8, u8) = (24, 25, 30);
@@ -135,8 +264,13 @@ const RED: (u8, u8, u8) = (255, 92, 98);
 const BLUE: (u8, u8, u8) = (108, 160, 255);
 
 impl Overlay {
-    pub fn new(instance: HINSTANCE, owner: HWND, on_click: u32) -> windows::core::Result<Overlay> {
-        let _ = CLICK.set((owner.0 as isize, on_click));
+    pub fn new(
+        instance: HINSTANCE,
+        owner: HWND,
+        on_click: u32,
+        on_drop: u32,
+    ) -> windows::core::Result<Overlay> {
+        let _ = OWNER.set((owner.0 as isize, on_click, on_drop));
         let class = w!("DitadoOverlay");
         // SAFETY: classe e janela com dados constantes.
         let hwnd = unsafe {
@@ -172,14 +306,13 @@ impl Overlay {
             ticks: 0,
             visible: false,
             compact: true,
+            place: None,
         })
     }
 
-    /// Posiciona no monitor de `target` e mostra.
-    pub fn show(&mut self, target: Option<HWND>, view: View) {
+    fn use_monitor(&mut self, monitor: HMONITOR) {
         // SAFETY: consultas de monitor com estruturas inicializadas.
         unsafe {
-            let monitor = MonitorFromWindow(target.unwrap_or_default(), MONITOR_DEFAULTTOPRIMARY);
             let mut info = MONITORINFO {
                 cbSize: size_of::<MONITORINFO>() as u32,
                 ..Default::default()
@@ -194,6 +327,24 @@ impl Overlay {
                 self.set_font();
             }
         }
+    }
+
+    /// Fim do arraste: devolve a posição para guardar.
+    pub fn dropped(&mut self) -> Option<[f32; 2]> {
+        DRAG.take()?;
+        // SAFETY: nossa janela.
+        let monitor = unsafe { MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTOPRIMARY) };
+        self.use_monitor(monitor);
+        self.place = Some(fraction(self.work, bounds(self.hwnd)));
+        self.place
+    }
+
+    /// Posiciona no monitor de `target` e mostra.
+    pub fn show(&mut self, target: Option<HWND>, view: View) {
+        // SAFETY: aceita janela nula ou inexistente.
+        let monitor =
+            unsafe { MonitorFromWindow(target.unwrap_or_default(), MONITOR_DEFAULTTOPRIMARY) };
+        self.use_monitor(monitor);
         self.view = view;
         self.level = 0.0;
         self.visible = true;
@@ -413,10 +564,15 @@ impl Overlay {
     fn present(&self, surface: &Surface) {
         let (w, h) = (surface.width, surface.height);
         let margin = self.px(16.0).ceil();
-        let position = POINT {
-            x: self.work.left + ((self.work.right - self.work.left) - w) / 2,
-            y: self.work.bottom - h - (self.px(20.0) - margin / 2.0) as i32,
+        let position = match self.place {
+            Some(at) => corner(self.work, (w, h), at, margin as i32),
+            None => POINT {
+                x: self.work.left + ((self.work.right - self.work.left) - w) / 2,
+                y: self.work.bottom - h - (self.px(20.0) - margin / 2.0) as i32,
+            },
         };
+        // Durante o arraste quem posiciona é o mouse.
+        let position = (!dragging()).then_some(&raw const position);
         let size = SIZE { cx: w, cy: h };
         let source = POINT::default();
         let blend = BLENDFUNCTION {
@@ -430,7 +586,7 @@ impl Overlay {
             let _ = UpdateLayeredWindow(
                 self.hwnd,
                 None,
-                Some(&position),
+                position,
                 Some(&size),
                 Some(surface.dc),
                 Some(&source),
@@ -547,6 +703,31 @@ pub fn tail(text: &str, fits: impl Fn(&str) -> bool) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn position_roundtrips_and_stays_on_screen() {
+        // segundo monitor, à esquerda do principal
+        let work = RECT {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1040,
+        };
+        let c = corner(work, (118, 68), [0.25, 0.5], 16);
+        assert_eq!((c.x, c.y), (-1440 - 59, 520 - 34));
+        let r = RECT {
+            left: c.x,
+            top: c.y,
+            right: c.x + 118,
+            bottom: c.y + 68,
+        };
+        let f = fraction(work, r);
+        assert!((f[0] - 0.25).abs() < 0.001 && (f[1] - 0.5).abs() < 0.001);
+        let c = corner(work, (118, 68), [1.0, 1.0], 16);
+        assert_eq!((c.x + 118 - 16, c.y + 68 - 16), (0, 1040));
+        let c = corner(work, (118, 68), [0.0, 0.0], 16);
+        assert_eq!((c.x + 16, c.y + 16), (-1920, 0));
+    }
+
     /// Com DITADO_TEST_IMG, grava a pílula em BMP para conferência, sem abrir janela.
     #[test]
     fn compact_pill_has_no_text() {
@@ -565,6 +746,7 @@ mod tests {
             ticks: 5,
             visible: false,
             compact: true,
+            place: None,
         };
         o.set_font();
         for (name, rms, transcribing) in [
