@@ -23,7 +23,8 @@ pub enum Kind {
 }
 
 pub fn classify(class: &str, exe: &str, ours: bool) -> Kind {
-    if ours
+    // na janela de configurações há um campo para experimentar
+    if (ours && class != crate::settings::CLASS_NAME)
         || exe.eq_ignore_ascii_case("openlogi-overlay.exe")
         || matches!(
             class,
@@ -41,6 +42,14 @@ pub fn classify(class: &str, exe: &str, ours: bool) -> Kind {
     } else {
         Kind::App
     }
+}
+
+/// Janela deste processo.
+pub fn ours(window: HWND) -> bool {
+    let mut pid = 0;
+    // SAFETY: só consulta.
+    unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
+    pid == std::process::id()
 }
 
 pub fn kind(window: HWND) -> Kind {
@@ -126,6 +135,10 @@ mod tests {
             Kind::Ignored
         );
         assert_eq!(classify("Notepad", "Notepad.exe", true), Kind::Ignored);
+        assert_eq!(
+            classify("DitadoConfiguracoes", "ditado.exe", true),
+            Kind::App
+        );
         assert_eq!(classify("Progman", "explorer.exe", false), Kind::Desktop);
         assert_eq!(classify("Notepad", "Notepad.exe", false), Kind::App);
     }

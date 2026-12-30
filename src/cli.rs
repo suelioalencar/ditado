@@ -10,10 +10,14 @@ use windows::Win32::System::Console::{
 use crate::openlogi::{self, Target};
 use crate::{audio, engine};
 
+/// Inicia sem abrir a janela.
+pub const BACKGROUND: &str = "--segundo-plano";
+
 pub const HELP: &str = "Ditado — ditado offline para Windows
 
 Uso:
-  ditado                            inicia na bandeja do sistema
+  ditado                            abre a janela de configurações
+  ditado --segundo-plano            inicia sem abrir a janela
   ditado alternar                   começa ou termina o ditado
   ditado iniciar | parar | cancelar
   ditado sair                       encerra o programa em execução
@@ -36,6 +40,7 @@ pub enum Control {
     Parar,
     Cancelar,
     Sair,
+    Abrir,
 }
 
 impl Control {
@@ -46,6 +51,7 @@ impl Control {
             Control::Parar,
             Control::Cancelar,
             Control::Sair,
+            Control::Abrir,
         ]
         .into_iter()
         .find(|c| *c as usize == code)
@@ -54,7 +60,9 @@ impl Control {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
-    Tray,
+    Run {
+        open: bool,
+    },
     Control(Control),
     Transcribe(PathBuf),
     List,
@@ -69,7 +77,8 @@ pub enum Command {
 pub fn parse(args: &[String]) -> Result<Command, String> {
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     Ok(match words.as_slice() {
-        [] => Command::Tray,
+        [] => Command::Run { open: true },
+        [BACKGROUND] => Command::Run { open: false },
         ["alternar"] => Command::Control(Control::Alternar),
         ["iniciar"] => Command::Control(Control::Iniciar),
         ["parar"] => Command::Control(Control::Parar),
@@ -143,7 +152,12 @@ pub fn transcribe(path: &std::path::Path) -> Result<String, String> {
     resampler.finish(&mut pcm);
     let (config, _) = crate::config::load();
     let models = engine::load(config.threads)?;
-    engine::transcribe(&models, &config.idioma, &pcm)
+    engine::transcribe(
+        &models,
+        &config.idioma,
+        &crate::vocab::Vocab::parse(&config.vocabulario),
+        &pcm,
+    )
 }
 
 fn read_devices() -> Result<Vec<openlogi::Device>, String> {
@@ -212,7 +226,8 @@ mod tests {
 
     #[test]
     fn commands() {
-        assert_eq!(p(""), Ok(Command::Tray));
+        assert_eq!(p(""), Ok(Command::Run { open: true }));
+        assert_eq!(p("--segundo-plano"), Ok(Command::Run { open: false }));
         assert_eq!(p("alternar"), Ok(Command::Control(Control::Alternar)));
         assert_eq!(
             p("transcrever a.wav"),

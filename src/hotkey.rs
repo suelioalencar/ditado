@@ -137,6 +137,50 @@ pub fn parse(s: &str) -> Option<Chord> {
     Some(chord)
 }
 
+/// O inverso de `parse`. `None` para teclas que atrapalhariam sozinhas (uma letra, por exemplo).
+pub fn name(chord: Chord) -> Option<String> {
+    let key = match chord.vk {
+        vk @ 0x70..=0x87 => format!("F{}", vk - 0x6F),
+        vk @ (0x30..=0x39 | 0x41..=0x5A) => char::from(vk as u8).to_string(),
+        vk => NAMES.iter().find(|n| n.1 == vk)?.0.to_string(),
+    };
+    let alone = matches!(chord.vk, 0x70..=0x87 | 0x13);
+    if !alone && chord.mods & (MOD_CTRL | MOD_ALT | MOD_WIN) == 0 {
+        return None;
+    }
+    let mut text = String::new();
+    for (bit, name) in [
+        (MOD_CTRL, "Ctrl+"),
+        (MOD_ALT, "Alt+"),
+        (MOD_SHIFT, "Shift+"),
+        (MOD_WIN, "Win+"),
+    ] {
+        if chord.mods & bit != 0 {
+            text.push_str(name);
+        }
+    }
+    text.push_str(&key);
+    // `parse` recusa o que o Ditado usa para si
+    (parse(&text) == Some(chord)).then_some(text)
+}
+
+const NAMES: [(&str, u16); 14] = [
+    ("Space", 0x20),
+    ("Enter", 0x0D),
+    ("Tab", 0x09),
+    ("Backspace", 0x08),
+    ("Insert", 0x2D),
+    ("Delete", 0x2E),
+    ("Home", 0x24),
+    ("End", 0x23),
+    ("PageUp", 0x21),
+    ("PageDown", 0x22),
+    ("Up", 0x26),
+    ("Down", 0x28),
+    ("Left", 0x25),
+    ("Right", 0x27),
+];
+
 fn key(p: &str) -> Option<u16> {
     if let Some(n) = p.strip_prefix('f').and_then(|n| n.parse::<u16>().ok()) {
         return (1..=24).contains(&n).then(|| 0x6F + n);
@@ -230,6 +274,24 @@ mod tests {
         let mut h = Hybrid::default();
         h.press(u32::MAX - 100);
         assert_eq!(h.release(400, true), Action::Stop);
+    }
+
+    #[test]
+    fn names_roundtrip() {
+        for text in [
+            "Ctrl+Alt+Space",
+            "F9",
+            "Ctrl+Shift+D",
+            "Win+PageUp",
+            "Alt+7",
+        ] {
+            assert_eq!(parse(text).and_then(name).as_deref(), Some(text));
+        }
+        let refused = |mods, vk| assert_eq!(name(Chord { mods, vk }), None);
+        refused(0, 0x41); // letra sozinha
+        refused(MOD_SHIFT, 0x41);
+        refused(MOD_CTRL, 0x56); // Ctrl+V
+        refused(MOD_CTRL, 0xBA); // tecla sem nome
     }
 
     #[test]

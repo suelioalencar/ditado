@@ -57,14 +57,12 @@ impl Tray {
                 .unwrap_or_default()
             }
         };
-        let tray = Tray {
+        Tray {
             hwnd,
             idle: load(1),
             recording: load(2),
             is_recording: false,
-        };
-        tray.add();
-        tray
+        }
     }
 
     fn data(&self) -> NOTIFYICONDATAW {

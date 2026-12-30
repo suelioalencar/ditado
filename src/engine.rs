@@ -8,6 +8,7 @@ use std::sync::mpsc::Receiver;
 use tinyasr::{Event, Files, Models, Session, Transcription, Word};
 
 use crate::audio::{RATE, Resampler};
+use crate::vocab::Vocab;
 
 const ASR: &[u8] = include_bytes!("../models/en-es-it-pt.tzf.gz");
 const VAD: &[u8] = include_bytes!("../models/silero_vad.onnx.gz");
@@ -19,6 +20,7 @@ pub enum Msg {
     Begin {
         id: u64,
         lang: String,
+        vocab: Vocab,
         /// O texto já está sendo inserido: o final tem de continuar o parcial, sem refazer tudo.
         live: bool,
     },
@@ -116,13 +118,24 @@ impl Live {
     }
 }
 
+/// Preferência pelas palavras do usuário. O padrão do modelo (1,3) quase não mudava o resultado;
+/// com 7, nomes próprios e siglas passam a sair certos sem alterar as frases comuns testadas.
+const VOCAB_SCORE: f32 = 7.0;
+
 /// Passada completa sobre uma gravação pronta (16 kHz).
-pub fn transcribe(models: &Models, lang: &str, audio: &[f32]) -> Result<String, String> {
+pub fn transcribe(
+    models: &Models,
+    lang: &str,
+    vocab: &Vocab,
+    audio: &[f32],
+) -> Result<String, String> {
     let mut t = Transcription::new(models, lang, tinyasr::DEFAULT_BEAM)?;
+    let phrases: Vec<&str> = vocab.phrases.iter().map(String::as_str).collect();
+    t.set_context_phrases(&phrases, VOCAB_SCORE);
     t.push(audio);
     t.finish();
     let words: Vec<Word> = t.flatten().collect();
-    Ok(join(&words))
+    Ok(vocab.apply(&join(&words)))
 }
 
 pub fn run(rx: Receiver<Msg>, threads: usize, flags: Arc<Flags>, out: impl Fn(Output)) {
@@ -140,8 +153,14 @@ pub fn run(rx: Receiver<Msg>, threads: usize, flags: Arc<Flags>, out: impl Fn(Ou
                 Err(_) => return,
             },
         };
-        if let Msg::Begin { id, lang, live } = msg {
-            match record(&models, &rx, id, &lang, live, &flags, &out) {
+        if let Msg::Begin {
+            id,
+            lang,
+            vocab,
+            live,
+        } = msg
+        {
+            match record(&models, &rx, id, &lang, &vocab, live, &flags, &out) {
                 Ok(pending) => next = pending,
                 Err(e) => out(Output::Failed(e)),
             }
@@ -156,11 +175,14 @@ fn record(
     rx: &Receiver<Msg>,
     id: u64,
     lang: &str,
+    vocab: &Vocab,
     inserting: bool,
     flags: &Flags,
     out: &impl Fn(Output),
 ) -> Result<Option<Msg>, String> {
     let mut session = Session::new(models, lang, Default::default())?;
+    let phrases: Vec<&str> = vocab.phrases.iter().map(String::as_str).collect();
+    session.set_context_phrases(&phrases, VOCAB_SCORE);
     let mut live = Live::default();
     let mut shown = String::new();
     let mut resampler: Option<(u32, Resampler)> = None;
@@ -192,7 +214,7 @@ fn record(
                 }
                 live.apply(session.push(&audio[fed..]));
                 fed = audio.len();
-                let text = live.shown();
+                let text = vocab.apply(&live.shown());
                 if text != shown {
                     shown.clone_from(&text);
                     out(Output::Partial { id, text });
@@ -207,11 +229,11 @@ fn record(
         r.finish(&mut audio);
     }
     let text = if !inserting && audio.len() <= FULL_PASS_LIMIT {
-        transcribe(models, lang, &audio)?
+        transcribe(models, lang, vocab, &audio)?
     } else {
         live.apply(session.push(&audio[fed..]));
         live.apply(session.finish());
-        live.committed()
+        vocab.apply(&live.committed())
     };
     out(Output::Final { id, text });
     Ok(None)
@@ -250,6 +272,7 @@ mod tests {
         tx.send(Msg::Begin {
             id: 1,
             lang: "pt".into(),
+            vocab: Vocab::parse(&std::env::var("DITADO_TEST_VOCAB").unwrap_or_default()),
             live: true,
         })
         .unwrap();

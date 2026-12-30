@@ -13,8 +13,11 @@ mod live;
 mod openlogi;
 mod openlogi_apply;
 mod overlay;
+mod settings;
+mod shortcut;
 mod tray;
 mod util;
+mod vocab;
 
 use std::process::ExitCode;
 
@@ -29,7 +32,7 @@ fn main() -> ExitCode {
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
     let command = cli::parse(&args);
-    if command != Ok(Command::Tray) {
+    if !matches!(command, Ok(Command::Run { .. })) {
         cli::attach_console();
     }
     let result = match command {
@@ -37,12 +40,12 @@ fn main() -> ExitCode {
             cli::error(&format!("{e}\n\n{}", cli::HELP));
             return ExitCode::from(2);
         }
-        Ok(Command::Tray) => {
+        Ok(Command::Run { open }) => {
             // SAFETY: antes de criar qualquer janela.
             unsafe {
                 let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             }
-            app::run()
+            app::run(open)
                 .map(|()| String::new())
                 .map_err(|e| e.to_string())
         }

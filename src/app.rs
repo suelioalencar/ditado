@@ -17,15 +17,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
     VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
-use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetMessageTime,
-    GetMessageW, IDYES, KillTimer, MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK,
-    MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MSG, MessageBoxW, PostMessageW, PostQuitMessage,
-    RegisterClassW, RegisterWindowMessageW, SMTO_ABORTIFHUNG, SW_SHOWNORMAL, SendMessageTimeoutW,
-    SetForegroundWindow, SetTimer, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_CLOSE,
-    WM_CONTEXTMENU, WM_COPYDATA, WM_DESTROY, WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP,
-    WM_TIMER, WNDCLASSW, WS_POPUP,
+    ASFW_ANY, AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    DispatchMessageW, FindWindowW, GetMessageTime, GetMessageW, IDYES, KillTimer,
+    MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MB_TOPMOST,
+    MB_YESNO, MSG, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, SetForegroundWindow, SetTimer,
+    TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_COPYDATA, WM_DESTROY,
+    WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -41,7 +40,8 @@ use crate::openlogi::{self, Target};
 use crate::overlay::{Overlay, View};
 use crate::tray::{self, Node, Tray, WM_TRAY};
 use crate::util::{log, wide};
-use crate::{autostart, overlay};
+use crate::vocab::Vocab;
+use crate::{autostart, overlay, settings};
 
 const CLASS: PCWSTR = w!("DitadoJanela");
 const WM_COMMAND_IN: u32 = WM_APP + 2;
@@ -59,6 +59,7 @@ const TIMER_POLL: usize = 1;
 const TIMER_FRAME: usize = 2;
 const TIMER_LIMIT: usize = 3;
 const TIMER_HIDE: usize = 4;
+const TIMER_ICON: usize = 5;
 const MAX_RECORDING_MS: u32 = 10 * 60 * 1000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -177,6 +178,25 @@ impl App {
         }
     }
 
+    /// Aviso do Windows. Sem ícone na bandeja, ele aparece só enquanto dura o aviso.
+    fn notify(&mut self, text: &str) {
+        if !self.config.mostrar_bandeja {
+            self.tray.add();
+            self.timer(TIMER_ICON, 10_000);
+        }
+        self.tray.balloon(text);
+    }
+
+    fn unregister_hotkeys(&mut self) {
+        for (slot, id) in self.chords.iter_mut().zip([HK_KEYBOARD, HK_OPENLOGI]) {
+            *slot = None;
+            // SAFETY: janela nossa; desregistrar o que não existe só falha.
+            unsafe {
+                let _ = UnregisterHotKey(Some(self.hwnd), id);
+            }
+        }
+    }
+
     fn register_hotkeys(&mut self) {
         let mut failed = Vec::new();
         let wanted = [
@@ -189,7 +209,7 @@ impl App {
                 let _ = UnregisterHotKey(Some(self.hwnd), id);
             }
             *slot = None;
-            if text.trim().is_empty() {
+            if text.trim().is_empty() || (id == HK_KEYBOARD && !self.config.atalho_ativo) {
                 continue;
             }
             match hotkey::parse(&text) {
@@ -198,7 +218,7 @@ impl App {
             }
         }
         if !failed.is_empty() {
-            self.tray.balloon(&format!(
+            self.notify(&format!(
                 "Não foi possível registrar o atalho {} (inválido ou em uso por outro programa).",
                 failed.join(" e ")
             ));
@@ -208,13 +228,14 @@ impl App {
     fn reload_config(&mut self) {
         let (config, warning) = config::load();
         let rekey = config.atalho != self.config.atalho
+            || config.atalho_ativo != self.config.atalho_ativo
             || config.atalho_openlogi != self.config.atalho_openlogi;
         self.config = config;
         if rekey {
             self.register_hotkeys();
         }
         if let Some(w) = warning {
-            self.tray.balloon(&w);
+            self.notify(&w);
         }
     }
 
@@ -243,13 +264,15 @@ impl App {
         let now = foreground::current();
         let target = match foreground::kind(now) {
             Kind::App => Some(now),
-            Kind::Desktop if source != Source::Tray => None,
+            Kind::Desktop if source == Source::Hotkey => None,
             _ => foreground::last_app(),
         };
-        if source == Source::Tray
+        // Clicou na bandeja ou num atalho da área de trabalho: volta para onde estava escrevendo.
+        if source != Source::Hotkey
+            && target.is_some_and(|t| t != now)
             && let Some(t) = target
         {
-            // SAFETY: janela existente; o clique na bandeja nos deu o direito de trocar o foco.
+            // SAFETY: janela existente; quem recebeu o clique nos cedeu o direito de trocar o foco.
             unsafe {
                 let _ = SetForegroundWindow(t);
             }
@@ -262,6 +285,7 @@ impl App {
         let _ = self.engine.send(Msg::Begin {
             id,
             lang: self.config.idioma.clone(),
+            vocab: Vocab::parse(&self.config.vocabulario),
             live: self.live_mode(),
         });
         let (events, hwnd) = (self.events_tx.clone(), self.hwnd.0 as isize);
@@ -279,7 +303,7 @@ impl App {
         self.phase = Phase::Recording {
             id,
             target,
-            from_tray: source == Source::Tray,
+            from_tray: source != Source::Hotkey,
         };
         if source != Source::Hotkey {
             self.hybrid.latch();
@@ -338,7 +362,7 @@ impl App {
         self.phase = Phase::Transcribing {
             id,
             target,
-            from_tray: from_tray || source == Source::Tray,
+            from_tray: from_tray || source != Source::Hotkey,
         };
         self.overlay.view = View::Transcribing;
         log(&format!("parado {id} ({source:?})"));
@@ -445,10 +469,15 @@ impl App {
             }
             TIMER_LIMIT => {
                 self.stop(Source::Command);
-                self.tray
-                    .balloon("Limite de 10 minutos atingido; transcrevendo o que foi gravado.");
+                self.notify("Limite de 10 minutos atingido; transcrevendo o que foi gravado.");
             }
             TIMER_HIDE => self.hide_overlay(),
+            TIMER_ICON => {
+                self.kill(id);
+                if !self.config.mostrar_bandeja {
+                    self.tray.remove();
+                }
+            }
             _ => self.kill(id),
         }
     }
@@ -528,7 +557,7 @@ impl App {
                 }
                 Ev::Engine(Output::Failed(e)) => {
                     self.cancel();
-                    self.tray.balloon(&format!("Falha no reconhecimento: {e}"));
+                    self.notify(&format!("Falha no reconhecimento: {e}"));
                 }
                 Ev::Capture(id, error) => {
                     if !matches!(self.phase, Phase::Recording { id: now, .. } if now == id) {
@@ -537,14 +566,13 @@ impl App {
                     match error {
                         CaptureError::Open(e) => {
                             self.cancel();
-                            self.tray.balloon(&format!(
+                            self.notify(&format!(
                                 "Não foi possível usar o microfone: {e}. Verifique a conexão e a privacidade do microfone no Windows."
                             ));
                         }
                         CaptureError::Lost(e) => {
                             self.stop(Source::Command);
-                            self.tray
-                                .balloon(&format!("O microfone foi desconectado: {e}"));
+                            self.notify(&format!("O microfone foi desconectado: {e}"));
                         }
                     }
                 }
@@ -571,7 +599,7 @@ impl App {
             Outcome::Copied => self.message("Texto copiado, use Ctrl+V"),
             Outcome::Failed => {
                 self.hide_overlay();
-                self.tray.balloon(
+                self.notify(
                     "Não foi possível inserir nem copiar o texto. Use \"Copiar último texto\".",
                 );
             }
@@ -600,7 +628,9 @@ fn deliver_pending() {
     } else {
         d.target
     };
-    let outcome = inject::deliver(owner, target, &d.text, d.paste);
+    // Colar na nossa própria janela não dá: ela só leria a área de transferência depois.
+    let paste = d.paste && !target.is_some_and(foreground::ours);
+    let outcome = inject::deliver(owner, target, &d.text, paste);
     if outcome == Outcome::Inserted {
         // sempre dá para colar de novo com Ctrl+V
         inject::set_clipboard(owner, Some(d.text.trim_end()), false);
@@ -622,7 +652,7 @@ enum Choice {
     Link(String, Target),
     Unlink,
     Autostart,
-    OpenConfig,
+    Settings,
     Exit,
 }
 
@@ -761,7 +791,7 @@ fn show_menu() {
             config.posicao.is_none(),
             Choice::ResetPlace,
         ),
-        item("Abrir configuração", false, Choice::OpenConfig),
+        item("Configurações…", false, Choice::Settings),
         Node::Separator,
         item("Sair", false, Choice::Exit),
     ];
@@ -770,14 +800,99 @@ fn show_menu() {
     }
 }
 
-fn save(change: impl FnOnce(&mut Config)) {
+pub fn save(change: impl FnOnce(&mut Config)) {
     let result = config::update(change);
     with(|a| match result {
         Ok(c) => a.config = c,
-        Err(e) => a
-            .tray
-            .balloon(&format!("Não foi possível salvar a configuração: {e}")),
+        Err(e) => a.notify(&format!("Não foi possível salvar a configuração: {e}")),
     });
+    settings::refresh(&self::config());
+}
+
+pub fn config() -> Config {
+    with(|a| a.config.clone()).unwrap_or_default()
+}
+
+/// Solta os atalhos enquanto o usuário escolhe um novo.
+pub fn suspend_hotkeys() {
+    with(App::unregister_hotkeys);
+}
+
+pub fn resume_hotkeys() {
+    with(App::register_hotkeys);
+}
+
+/// Troca o atalho de teclado; se outro programa já o usa, mantém o anterior.
+pub fn set_hotkey(text: &str) -> Result<(), String> {
+    let free = with(|a| {
+        a.unregister_hotkeys();
+        let chord =
+            hotkey::parse(text).filter(|c| Some(*c) != hotkey::parse(&a.config.atalho_openlogi));
+        let ok = chord.is_some_and(|c| register(a.hwnd, HK_KEYBOARD, c));
+        a.unregister_hotkeys();
+        ok
+    })
+    .unwrap_or(false);
+    if free {
+        save(|c| {
+            c.atalho = text.into();
+            c.atalho_ativo = true;
+        });
+    }
+    resume_hotkeys();
+    if free {
+        Ok(())
+    } else {
+        Err(format!(
+            "{text} já está em uso por outro programa. Escolha outro."
+        ))
+    }
+}
+
+pub fn set_tray(on: bool) {
+    save(|c| c.mostrar_bandeja = on);
+    with(|a| if on { a.tray.add() } else { a.tray.remove() });
+}
+
+/// Algum botão ou espaço do anel aciona o Ditado?
+pub fn openlogi_linked() -> bool {
+    let shortcut = config().atalho_openlogi;
+    openlogi::read(&openlogi::path())
+        .and_then(|s| openlogi::parse(&s))
+        .is_ok_and(|doc| {
+            openlogi::devices(&doc, &shortcut)
+                .iter()
+                .any(|d| d.slots.iter().chain(&d.buttons).any(|e| e.ours))
+        })
+}
+
+pub fn openlogi_unlink() {
+    choose(Choice::Unlink);
+}
+
+pub fn openlogi_popup() {
+    if let Some(h) = with(|a| a.hwnd)
+        && let Some(choice) = tray::popup(h, openlogi_menu(&config()))
+    {
+        choose(choice);
+    }
+}
+
+pub fn exit() {
+    choose(Choice::Exit);
+}
+
+fn open_settings() {
+    // SAFETY: módulo do próprio executável.
+    let instance =
+        unsafe { GetModuleHandleW(None) }.map_or(HINSTANCE::default(), |m| HINSTANCE(m.0));
+    with(App::reload_config);
+    settings::show(
+        instance,
+        &config(),
+        audio::input_names(),
+        openlogi::path().exists(),
+    );
 }
 
 fn choose(choice: Choice) {
@@ -796,7 +911,7 @@ fn choose(choice: Choice) {
         Choice::CopyLast => {
             with(|a| {
                 if !inject::set_clipboard(a.hwnd, Some(&a.last_text), false) {
-                    a.tray.balloon("A área de transferência está ocupada.");
+                    a.notify("A área de transferência está ocupada.");
                 }
             });
         }
@@ -813,30 +928,10 @@ fn choose(choice: Choice) {
         }
         Choice::Autostart => {
             if let Err(e) = autostart::set(!autostart::enabled()) {
-                with(|a| {
-                    a.tray
-                        .balloon(&format!("Não foi possível alterar a inicialização: {e}"))
-                });
+                with(|a| a.notify(&format!("Não foi possível alterar a inicialização: {e}")));
             }
         }
-        Choice::OpenConfig => {
-            let path = config::path();
-            if !path.exists() {
-                save(|_| {});
-            }
-            let argument = wide(&format!("\"{}\"", path.display()));
-            // SAFETY: textos terminados em zero.
-            unsafe {
-                ShellExecuteW(
-                    None,
-                    w!("open"),
-                    w!("notepad.exe"),
-                    PCWSTR(argument.as_ptr()),
-                    None,
-                    SW_SHOWNORMAL,
-                );
-            }
-        }
+        Choice::Settings => open_settings(),
         Choice::Exit => {
             if let Some(h) = with(|a| a.hwnd) {
                 // SAFETY: janela nossa; WM_DESTROY não precisa do estado emprestado aqui.
@@ -905,6 +1000,7 @@ fn confirm_link(device: &str, target: Target) {
 fn command(control: Control) {
     match control {
         Control::Sair => choose(Choice::Exit),
+        Control::Abrir => open_settings(),
         _ => {
             with(|a| match control {
                 Control::Alternar => a.toggle(Source::Command),
@@ -913,7 +1009,7 @@ fn command(control: Control) {
                 }
                 Control::Parar => a.stop(Source::Command),
                 Control::Cancelar => a.cancel(),
-                Control::Sair => {}
+                Control::Sair | Control::Abrir => {}
             });
         }
     }
@@ -984,7 +1080,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             unsafe { PostQuitMessage(0) };
         }
         m if m == taskbar => {
-            with(|a| a.tray.add());
+            with(|a| {
+                if a.config.mostrar_bandeja {
+                    a.tray.add();
+                }
+            });
         }
         // SAFETY: repasse padrão.
         _ => return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
@@ -1003,6 +1103,10 @@ fn post_command(hwnd: HWND, control: Control) -> bool {
         cbData: 0,
         lpData: std::ptr::null_mut(),
     };
+    // SAFETY: cede à instância em execução o direito de trazer janelas para a frente.
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
     let mut reply = 0usize;
     // SAFETY: a estrutura vive durante o envio síncrono.
     let sent = unsafe {
@@ -1028,6 +1132,7 @@ pub fn send(control: Control) -> Result<(), String> {
         }
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         std::process::Command::new(exe)
+            .arg(crate::cli::BACKGROUND)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -1048,12 +1153,15 @@ pub fn send(control: Control) -> Result<(), String> {
 }
 
 /// Laço principal. Volta quando o usuário sai.
-pub fn run() -> windows::core::Result<()> {
+pub fn run(open: bool) -> windows::core::Result<()> {
     // SAFETY: mutex nomeado; o handle fica aberto até o processo terminar.
     unsafe {
         let _mutex = CreateMutexW(None, false, w!(r"Local\DitadoInstancia"))?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
             log("já em execução");
+            if open {
+                let _ = send(Control::Abrir);
+            }
             return Ok(());
         }
     }
@@ -1123,17 +1231,27 @@ pub fn run() -> windows::core::Result<()> {
         heard: String::new(),
         live: Live::default(),
     };
+    if app.config.mostrar_bandeja {
+        app.tray.add();
+    }
     app.register_hotkeys();
     if let Some(w) = warning {
-        app.tray.balloon(&w);
+        app.notify(&w);
     }
     APP.with(|a| *a.borrow_mut() = Some(app));
     log("pronto");
+    autostart::update();
+    if open {
+        open_settings();
+    }
 
     let mut msg = MSG::default();
     // SAFETY: laço de mensagens padrão.
     unsafe {
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+            if settings::filter(&msg) {
+                continue;
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }

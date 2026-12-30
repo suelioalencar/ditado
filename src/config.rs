@@ -41,8 +41,13 @@ pub struct Config {
     /// Segundos sem palavras novas para encerrar e inserir sozinho; 0 desliga.
     pub silencio_segundos: f32,
     pub atalho: String,
+    pub atalho_ativo: bool,
     pub atalho_openlogi: String,
     pub threads: usize,
+    /// Palavras preferidas e trocas; ver `vocab`.
+    pub vocabulario: String,
+    /// Ícone perto do relógio.
+    pub mostrar_bandeja: bool,
     /// Centro da barra em fração da tela (x, y); ausente = embaixo, no meio.
     pub posicao: Option<[f32; 2]>,
     pub vinculos_openlogi: Vec<Link>,
@@ -58,8 +63,11 @@ impl Default for Config {
             silencio_segundos: 3.0,
             ao_vivo: true,
             atalho: "Ctrl+Alt+Space".into(),
+            atalho_ativo: true,
             atalho_openlogi: "F20".into(),
             threads: 4,
+            vocabulario: String::new(),
+            mostrar_bandeja: true,
             posicao: None,
             vinculos_openlogi: Vec::new(),
         }
@@ -74,6 +82,11 @@ pub const LANGUAGES: [(&str, &str); 4] = [
 ];
 
 pub fn path() -> PathBuf {
+    // Teste nunca lê nem grava a configuração de quem usa o programa.
+    if cfg!(test) {
+        let dir = format!("ditado-teste-{}", std::process::id());
+        return std::env::temp_dir().join(dir).join("config.toml");
+    }
     let dir = std::env::var_os("DITADO_CONFIG_DIR").map_or_else(
         || PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("Ditado"),
         PathBuf::from,

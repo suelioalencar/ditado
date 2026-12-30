@@ -36,11 +36,22 @@ pub fn enabled() -> bool {
     read(NAME).is_some()
 }
 
+/// Entradas de versões antigas abririam a janela a cada início do Windows.
+pub fn update() {
+    if read(NAME).is_some_and(|v| command().is_ok_and(|c| v != c && c.starts_with(&v))) {
+        let _ = set(true);
+    }
+}
+
+fn command() -> Result<String, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    Ok(format!("\"{}\" {}", exe.display(), crate::cli::BACKGROUND))
+}
+
 pub fn set(on: bool) -> Result<(), String> {
     let name = wide(NAME);
     let result = if on {
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let data = wide(&format!("\"{}\"", exe.display()));
+        let data = wide(&command()?);
         // SAFETY: texto UTF-16 terminado em zero, tamanho em bytes.
         unsafe {
             RegSetKeyValueW(

@@ -10,10 +10,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: cargo build --release --locked
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
       - shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # publicada à mão: não substitui os arquivos
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then exit 0; fi
           cd target/release
           sha256sum ditado.exe > ditado.exe.sha256
           gh release create "$GITHUB_REF_NAME" ditado.exe ditado.exe.sha256 --generate-notes
