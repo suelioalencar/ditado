@@ -1,0 +1,60 @@
+schema_version = 11
+
+[app_settings]
+launch_at_login = true
+thumbwheel_sensitivity = 14
+
+[devices."serial:0000testmx01"]
+dpi = 2800
+dpi_presets = [
+    2700,
+    2800,
+]
+
+[devices."serial:0000testmx01".identity]
+display_name = "MX Master 3S"
+codename = "MX Master 3S"
+kind = "mouse"
+
+[devices."serial:0000testmx01".identity.capabilities]
+buttons = true
+pointer = true
+haptic_panel = false
+
+# comentário que precisa sobreviver
+[devices."serial:0000testmx01".bindings]
+Back = "ShowActionsRing"
+Forward= "MouseForward" # avançar
+
+[devices."serial:0000testmx01".disabled_gestures.Forward]
+Up = "MissionControl"
+Down = "ShowDesktop"
+Left = "PrevTab"
+Right = "NextTab"
+Click = "MouseForward"
+
+[devices."serial:0000testmx01".action_ring]
+enabled = true
+haptics = true
+size = "medium"
+
+[devices."serial:0000testmx01".action_ring.default.slots.Top]
+action = "Cut"
+
+[devices."serial:0000testmx01".action_ring.default.slots.TopRight]
+action = "Copy"
+
+[devices."serial:0000testmx01".action_ring.default.slots.BottomRight]
+icon = "Search"
+
+[devices."serial:0000testmx01".action_ring.default.slots.BottomRight.action]
+CustomShortcut = "Ctrl+Space"
+
+[devices."serial:0000testmx01".action_ring.default.slots.Bottom]
+action = "PlayPause"
+
+[devices."serial:0000testmx01".action_ring.default.slots.BottomLeft]
+icon = "Camera"
+
+[devices."serial:0000testmx01".action_ring.default.slots.BottomLeft.action]
+RunShellCommand = "snippingtool"

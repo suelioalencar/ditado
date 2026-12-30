@@ -1,0 +1,4 @@
+Ditado
+Inclui os modelos e a biblioteca TinyASR (https://github.com/dkaraush/tinyasr), Apache License 2.0.
+Inclui o Silero VAD (https://github.com/snakers4/silero-vad), licença MIT.
+Os modelos TinyASR foram treinados principalmente com o YODAS v3 (ESPnet, CC BY 3.0).
