@@ -1,4 +1,6 @@
-//! Pílula na base da tela: janela em camadas que nunca recebe foco nem cliques.
+//! Pílula na base da tela: janela em camadas que nunca recebe foco; um clique encerra o ditado.
+
+use std::sync::OnceLock;
 
 use windows::Win32::Foundation::{
     COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
@@ -13,10 +15,11 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, HWND_TOPMOST, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, ShowWindow, ULW_ALPHA,
-    UpdateLayeredWindow, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, HWND_TOPMOST, IDC_HAND, LoadCursorW, MA_NOACTIVATE,
+    PostMessageW, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SetWindowPos, ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -101,7 +104,24 @@ pub struct Overlay {
     pub visible: bool,
 }
 
+/// Janela e mensagem que recebem o clique na pílula.
+static CLICK: OnceLock<(isize, u32)> = OnceLock::new();
+
 unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    match msg {
+        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_LBUTTONUP => {
+            if let Some(&(owner, message)) = CLICK.get() {
+                // SAFETY: publicar numa janela que talvez já não exista é inofensivo.
+                unsafe {
+                    let _ =
+                        PostMessageW(Some(HWND(owner as *mut _)), message, WPARAM(0), LPARAM(0));
+                }
+            }
+            return LRESULT(0);
+        }
+        _ => {}
+    }
     // SAFETY: repasse padrão.
     unsafe { DefWindowProcW(h, msg, w, l) }
 }
@@ -113,7 +133,8 @@ const RED: (u8, u8, u8) = (255, 92, 98);
 const BLUE: (u8, u8, u8) = (108, 160, 255);
 
 impl Overlay {
-    pub fn new(instance: HINSTANCE) -> windows::core::Result<Overlay> {
+    pub fn new(instance: HINSTANCE, owner: HWND, on_click: u32) -> windows::core::Result<Overlay> {
+        let _ = CLICK.set((owner.0 as isize, on_click));
         let class = w!("DitadoOverlay");
         // SAFETY: classe e janela com dados constantes.
         let hwnd = unsafe {
@@ -121,14 +142,11 @@ impl Overlay {
                 lpfnWndProc: Some(wndproc),
                 hInstance: instance,
                 lpszClassName: class,
+                hCursor: LoadCursorW(None, IDC_HAND)?,
                 ..Default::default()
             });
             CreateWindowExW(
-                WS_EX_NOACTIVATE
-                    | WS_EX_TOPMOST
-                    | WS_EX_TOOLWINDOW
-                    | WS_EX_LAYERED
-                    | WS_EX_TRANSPARENT,
+                WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
                 class,
                 w!("Ditado"),
                 WS_POPUP,

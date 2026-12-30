@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
@@ -35,6 +36,7 @@ use crate::engine::{self, Flags, Msg, Output};
 use crate::foreground::{self, Kind};
 use crate::hotkey::{self, Chord, Hybrid};
 use crate::inject::{self, Outcome};
+use crate::live::Live;
 use crate::openlogi::{self, Target};
 use crate::overlay::{Overlay, View};
 use crate::tray::{self, Node, Tray, WM_TRAY};
@@ -44,6 +46,7 @@ use crate::{autostart, overlay};
 const CLASS: PCWSTR = w!("DitadoJanela");
 const WM_COMMAND_IN: u32 = WM_APP + 2;
 const WM_EVENTS: u32 = WM_APP + 3;
+const WM_OVERLAY_CLICK: u32 = WM_APP + 4;
 /// Marca as mensagens WM_COPYDATA que são nossas.
 const COPYDATA_MAGIC: usize = 0x4449_5441;
 
@@ -108,6 +111,11 @@ struct App {
     events_tx: Sender<Ev>,
     last_text: String,
     next_id: u64,
+    /// Última vez que as palavras reconhecidas mudaram (ou o início da gravação).
+    last_change: Instant,
+    live: Live,
+    /// Palavras reconhecidas até agora, sem pontuação nem maiúsculas.
+    heard: String,
 }
 
 thread_local! {
@@ -216,6 +224,10 @@ impl App {
         self.timer(TIMER_HIDE, 2500);
     }
 
+    fn live_mode(&self) -> bool {
+        self.config.ao_vivo && self.config.insercao == Mode::Digitar
+    }
+
     fn hide_overlay(&mut self) {
         self.kill(TIMER_FRAME);
         self.kill(TIMER_HIDE);
@@ -241,11 +253,15 @@ impl App {
                 let _ = SetForegroundWindow(t);
             }
         }
+        self.last_change = Instant::now();
+        self.heard.clear();
+        self.live.reset();
         self.next_id += 1;
         let id = self.next_id;
         let _ = self.engine.send(Msg::Begin {
             id,
             lang: self.config.idioma.clone(),
+            live: self.live_mode(),
         });
         let (events, hwnd) = (self.events_tx.clone(), self.hwnd.0 as isize);
         self.level.store(0, Ordering::Relaxed);
@@ -335,6 +351,8 @@ impl App {
         // acorda a thread de reconhecimento para ela notar o cancelamento
         let _ = self.engine.send(Msg::End { id });
         self.phase = Phase::Idle;
+        // cancelar também retira o que já tinha sido escrito
+        self.live.update("");
         self.hide_overlay();
         log(&format!("cancelado {id}"));
     }
@@ -400,6 +418,25 @@ impl App {
             TIMER_FRAME if self.overlay.visible => {
                 self.overlay
                     .tick(f32::from_bits(self.level.load(Ordering::Relaxed)));
+                let ours: Vec<u16> = self.chords.iter().flatten().map(|c| c.vk).collect();
+                self.live.watch(&ours);
+                // Segurando a tecla quem decide é o usuário; travado, o silêncio encerra.
+                if matches!(self.phase, Phase::Recording { .. })
+                    && self.hybrid.state == hotkey::State::Latched
+                {
+                    match hotkey::on_silence(
+                        self.last_change.elapsed(),
+                        !self.heard.is_empty(),
+                        Duration::from_secs_f32(self.config.silencio_segundos.clamp(0.0, 60.0)),
+                    ) {
+                        hotkey::Silence::Wait => {}
+                        hotkey::Silence::Finish => self.stop(Source::Command),
+                        hotkey::Silence::GiveUp => {
+                            self.cancel();
+                            self.message("Nada reconhecido");
+                        }
+                    }
+                }
             }
             TIMER_LIMIT => {
                 self.stop(Source::Command);
@@ -412,10 +449,17 @@ impl App {
     }
 
     fn on_events(&mut self) -> Option<Delivery> {
+        let mut partial = None;
         while let Ok(ev) = self.events.try_recv() {
             match ev {
                 Ev::Engine(Output::Partial { id, text }) => {
                     if matches!(self.phase, Phase::Recording { id: now, .. } if now == id) {
+                        let words = hotkey::spoken(&text);
+                        if words != self.heard {
+                            self.heard = words;
+                            self.last_change = Instant::now();
+                        }
+                        partial = Some(inject::sanitize(text.trim()));
                         self.overlay.view = View::Listening(text);
                     }
                 }
@@ -437,14 +481,37 @@ impl App {
                         "resultado {id}: {} caracteres",
                         text.chars().count()
                     ));
-                    log(&format!("DEPURACAO {text:?}"));
                     if text.trim().is_empty() {
+                        self.live.update("");
                         self.message("Nada reconhecido");
                         continue;
                     }
                     self.last_text.clone_from(&text);
                     if self.config.espaco_final {
                         text.push(' ');
+                    }
+                    if self.live.started() {
+                        // parou pela bandeja: o foco ficou na barra de tarefas
+                        if from_tray
+                            && foreground::kind(foreground::current()) != Kind::App
+                            && let Some(w) = self.live.window()
+                        {
+                            // SAFETY: janela possivelmente fechada; a chamada só falha.
+                            unsafe {
+                                let _ = SetForegroundWindow(w);
+                            }
+                            std::thread::sleep(Duration::from_millis(150));
+                        }
+                        // parou por Ctrl+Alt+Espaço: espera soltar as teclas
+                        inject::wait_modifiers(Duration::from_secs(2));
+                        let done = self.live.update(&text);
+                        inject::set_clipboard(self.hwnd, Some(text.trim_end()), false);
+                        self.message(if done {
+                            "Texto inserido e copiado"
+                        } else {
+                            "Texto completo copiado, use Ctrl+V"
+                        });
+                        continue;
                     }
                     let paste = self.config.insercao == Mode::Colar;
                     return Some(Delivery {
@@ -478,6 +545,13 @@ impl App {
                 }
             }
         }
+        // Só o parcial mais novo interessa.
+        if let Some(text) = partial
+            && matches!(self.phase, Phase::Recording { .. })
+            && self.live_mode()
+        {
+            self.live.update(&text);
+        }
         None
     }
 
@@ -488,7 +562,7 @@ impl App {
             return;
         }
         match outcome {
-            Outcome::Inserted => self.hide_overlay(),
+            Outcome::Inserted => self.message("Texto inserido e copiado"),
             Outcome::Copied => self.message("Texto copiado, use Ctrl+V"),
             Outcome::Failed => {
                 self.hide_overlay();
@@ -514,7 +588,18 @@ fn deliver_pending() {
         }
         std::thread::sleep(std::time::Duration::from_millis(150));
     }
-    let outcome = inject::deliver(owner, d.target, &d.text, d.paste);
+    // O texto vai para onde o cursor está agora, não para onde estava no começo.
+    let now = foreground::current();
+    let target = if foreground::kind(now) == Kind::App {
+        Some(now)
+    } else {
+        d.target
+    };
+    let outcome = inject::deliver(owner, target, &d.text, d.paste);
+    if outcome == Outcome::Inserted {
+        // sempre dá para colar de novo com Ctrl+V
+        inject::set_clipboard(owner, Some(d.text.trim_end()), false);
+    }
     with(|a| a.after_delivery(outcome));
     // podem ter chegado eventos enquanto entregávamos
     wake(owner.0 as isize);
@@ -526,6 +611,7 @@ enum Choice {
     Language(&'static str),
     Mic(String),
     Insertion(Mode),
+    Live,
     CopyLast,
     Link(String, Target),
     Unlink,
@@ -648,6 +734,8 @@ fn show_menu() {
                     config.insercao == Mode::Colar,
                     Choice::Insertion(Mode::Colar),
                 ),
+                Node::Separator,
+                item("Escrever enquanto falo", config.ao_vivo, Choice::Live),
             ],
         ),
         if last {
@@ -689,6 +777,7 @@ fn choose(choice: Choice) {
         Choice::Language(code) => save(|c| c.idioma = code.into()),
         Choice::Mic(name) => save(|c| c.microfone = name),
         Choice::Insertion(mode) => save(|c| c.insercao = mode),
+        Choice::Live => save(|c| c.ao_vivo = !c.ao_vivo),
         Choice::CopyLast => {
             with(|a| {
                 if !inject::set_clipboard(a.hwnd, Some(&a.last_text), false) {
@@ -828,6 +917,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             with(|a| a.on_timer(wparam.0));
         }
         WM_EVENTS => deliver_pending(),
+        WM_OVERLAY_CLICK => {
+            with(|a| a.stop(Source::Command));
+        }
         WM_TRAY => match lparam.0 as u32 {
             WM_LBUTTONUP => {
                 with(|a| a.toggle(Source::Tray));
@@ -993,7 +1085,7 @@ pub fn run() -> windows::core::Result<()> {
     let mut app = App {
         hwnd,
         tray: Tray::new(instance, hwnd),
-        overlay: overlay::Overlay::new(instance)?,
+        overlay: overlay::Overlay::new(instance, hwnd, WM_OVERLAY_CLICK)?,
         config,
         phase: Phase::Idle,
         hybrid: Hybrid::default(),
@@ -1007,6 +1099,9 @@ pub fn run() -> windows::core::Result<()> {
         events_tx,
         last_text: String::new(),
         next_id: 0,
+        last_change: Instant::now(),
+        heard: String::new(),
+        live: Live::default(),
     };
     app.register_hotkeys();
     if let Some(w) = warning {

@@ -36,6 +36,10 @@ pub struct Config {
     pub microfone: String,
     pub insercao: Mode,
     pub espaco_final: bool,
+    /// Escreve no campo enquanto a pessoa fala (só no modo digitar).
+    pub ao_vivo: bool,
+    /// Segundos sem palavras novas para encerrar e inserir sozinho; 0 desliga.
+    pub silencio_segundos: f32,
     pub atalho: String,
     pub atalho_openlogi: String,
     pub threads: usize,
@@ -49,6 +53,8 @@ impl Default for Config {
             microfone: String::new(),
             insercao: Mode::Digitar,
             espaco_final: true,
+            silencio_segundos: 3.0,
+            ao_vivo: true,
             atalho: "Ctrl+Alt+Space".into(),
             atalho_openlogi: "F20".into(),
             threads: 4,

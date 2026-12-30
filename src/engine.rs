@@ -19,6 +19,8 @@ pub enum Msg {
     Begin {
         id: u64,
         lang: String,
+        /// O texto já está sendo inserido: o final tem de continuar o parcial, sem refazer tudo.
+        live: bool,
     },
     Audio {
         id: u64,
@@ -138,8 +140,8 @@ pub fn run(rx: Receiver<Msg>, threads: usize, flags: Arc<Flags>, out: impl Fn(Ou
                 Err(_) => return,
             },
         };
-        if let Msg::Begin { id, lang } = msg {
-            match record(&models, &rx, id, &lang, &flags, &out) {
+        if let Msg::Begin { id, lang, live } = msg {
+            match record(&models, &rx, id, &lang, live, &flags, &out) {
                 Ok(pending) => next = pending,
                 Err(e) => out(Output::Failed(e)),
             }
@@ -147,12 +149,14 @@ pub fn run(rx: Receiver<Msg>, threads: usize, flags: Arc<Flags>, out: impl Fn(Ou
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 /// Consome uma gravação. Devolve um `Begin` que tenha chegado no meio, para não perdê-lo.
 fn record(
     models: &Models,
     rx: &Receiver<Msg>,
     id: u64,
     lang: &str,
+    inserting: bool,
     flags: &Flags,
     out: &impl Fn(Output),
 ) -> Result<Option<Msg>, String> {
@@ -180,7 +184,10 @@ fn record(
                     r.push(&samples, &mut audio);
                 }
                 // Parada pedida numa gravação curta: a passada completa fará o texto.
-                if flags.stopped.load(Ordering::SeqCst) >= id && audio.len() <= FULL_PASS_LIMIT {
+                if !inserting
+                    && flags.stopped.load(Ordering::SeqCst) >= id
+                    && audio.len() <= FULL_PASS_LIMIT
+                {
                     continue;
                 }
                 live.apply(session.push(&audio[fed..]));
@@ -199,7 +206,7 @@ fn record(
     if let Some((_, r)) = resampler.as_mut() {
         r.finish(&mut audio);
     }
-    let text = if audio.len() <= FULL_PASS_LIMIT {
+    let text = if !inserting && audio.len() <= FULL_PASS_LIMIT {
         transcribe(models, lang, &audio)?
     } else {
         live.apply(session.push(&audio[fed..]));
@@ -230,6 +237,51 @@ mod tests {
             "Olá, mundo!"
         );
         assert_eq!(join(&[]), "");
+    }
+
+    /// Fala gravada em DITADO_TEST_WAV: o texto ao vivo tem de terminar igual ao final.
+    #[test]
+    fn live_insertion_converges() {
+        let Some(wav) = std::env::var_os("DITADO_TEST_WAV") else {
+            return;
+        };
+        let (samples, rate) = crate::audio::parse_wav(&std::fs::read(wav).unwrap()).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Msg::Begin {
+            id: 1,
+            lang: "pt".into(),
+            live: true,
+        })
+        .unwrap();
+        for block in samples.chunks(rate as usize / 10) {
+            tx.send(Msg::Audio {
+                id: 1,
+                rate,
+                samples: block.to_vec(),
+            })
+            .unwrap();
+        }
+        tx.send(Msg::End { id: 1 }).unwrap();
+        drop(tx);
+        let typed = std::cell::RefCell::new((String::new(), 0, 0, 0));
+        run(rx, 4, Arc::default(), |o| {
+            let (text, last) = match o {
+                Output::Partial { text, .. } => (text, false),
+                Output::Final { text, .. } => (text, true),
+                Output::Failed(e) => panic!("{e}"),
+            };
+            let mut t = typed.borrow_mut();
+            let (erase, add) = crate::live::edit(&t.0, &text);
+            let mut chars: Vec<char> = t.0.chars().collect();
+            chars.truncate(chars.len() - erase);
+            let next: String = chars.into_iter().chain(add.chars()).collect();
+            assert_eq!(next, text);
+            println!("-{erase:3} {text}");
+            *t = (next, t.1 + 1, t.2 + erase, t.3 + usize::from(last));
+        });
+        let t = typed.borrow();
+        println!("FIM {:?}; {} atualizações, {} apagados", t.0, t.1, t.2);
+        assert!(t.3 == 1 && t.1 > 3 && !t.0.is_empty());
     }
 
     #[test]

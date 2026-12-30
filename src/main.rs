@@ -9,6 +9,7 @@ mod engine;
 mod foreground;
 mod hotkey;
 mod inject;
+mod live;
 mod openlogi;
 mod openlogi_apply;
 mod overlay;

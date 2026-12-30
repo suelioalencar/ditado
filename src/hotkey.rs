@@ -1,5 +1,7 @@
 //! Semântica híbrida do atalho (toque liga/desliga, segurar = falar enquanto segura) e leitura de atalhos.
 
+use std::time::Duration;
+
 /// Abaixo disto é um toque: a gravação fica travada até o próximo acionamento.
 pub const TAP_MS: u32 = 350;
 
@@ -63,6 +65,38 @@ impl Hybrid {
     pub fn reset(&mut self) {
         self.state = State::Idle;
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Silence {
+    Wait,
+    /// Parou de falar: encerra e insere.
+    Finish,
+    /// Ninguém falou nada: fecha o microfone.
+    GiveUp,
+}
+
+const NOTHING_SAID: Duration = Duration::from_secs(15);
+
+/// `quiet`: há quanto tempo não surgem palavras novas; `limit` zero desliga.
+pub fn on_silence(quiet: Duration, spoke: bool, limit: Duration) -> Silence {
+    if limit.is_zero() {
+        Silence::Wait
+    } else if spoke && quiet >= limit {
+        Silence::Finish
+    } else if !spoke && quiet >= NOTHING_SAID.max(limit) {
+        Silence::GiveUp
+    } else {
+        Silence::Wait
+    }
+}
+
+/// Só as palavras: a pontuação que o modelo revisa na pausa não conta como fala.
+pub fn spoken(text: &str) -> String {
+    text.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
 }
 
 pub const MOD_ALT: u32 = 1;
@@ -178,6 +212,17 @@ mod tests {
         h.latch();
         h.reset();
         assert_eq!(h.press(2), Action::Start);
+    }
+
+    #[test]
+    fn silence_finishes_only_after_speech() {
+        let s = Duration::from_secs;
+        assert_eq!(on_silence(s(1), true, s(2)), Silence::Wait);
+        assert_eq!(on_silence(s(2), true, s(2)), Silence::Finish);
+        assert_eq!(on_silence(s(5), false, s(2)), Silence::Wait);
+        assert_eq!(on_silence(s(15), false, s(2)), Silence::GiveUp);
+        assert_eq!(on_silence(s(99), true, s(0)), Silence::Wait);
+        assert_eq!(spoken("Olá, tudo bem?"), spoken("olá tudo bem"));
     }
 
     #[test]

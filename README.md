@@ -6,7 +6,7 @@ Idiomas: português, inglês, espanhol e italiano.
 
 ## Usar no OpenLogi
 
-**Anel de ações:** abra o anel e clique em "Ditado" para começar; repita para parar e inserir o texto.
+**Anel de ações:** abra o anel, clique em "Ditado" e fale. O texto vai aparecendo onde está o cursor e se corrige enquanto você fala. Três segundos depois de você parar, o ditado encerra e o texto completo também fica copiado (Ctrl+V). Para terminar antes, clique na barra ou acione o anel de novo.
 
 Para vincular, use o menu do ícone na bandeja, em OpenLogi, ou o terminal:
 
@@ -28,7 +28,9 @@ Em um botão do mouse, segure para falar e solte para inserir. O Ditado faz back
 - `Esc` cancela a gravação.
 - Clique com o botão direito no ícone para escolher idioma, microfone, modo de inserção e início com o Windows (desligado por padrão).
 
-Se a janela de destino mudar durante o ditado, o texto vai para a área de transferência.
+Se você clicar ou teclar durante o ditado, o Ditado para de escrever no campo, para não apagar nada seu, e o texto completo fica copiado. Para inserir só no final, desmarque "Escrever enquanto falo" em Modo de inserção.
+
+O texto também fica na área de transferência, substituindo o que estava lá. O tempo de silêncio é o `silencio_segundos` da configuração; `0` desliga o encerramento automático.
 
 A configuração fica em `%APPDATA%\Ditado\config.toml`.
 

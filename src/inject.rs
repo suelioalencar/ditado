@@ -19,8 +19,8 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
-    KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU,
-    VK_RWIN, VK_SHIFT, VK_V,
+    KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, SendInput, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_LWIN,
+    VK_MENU, VK_RWIN, VK_SHIFT, VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 use windows::core::w;
@@ -92,7 +92,7 @@ fn send(inputs: &[INPUT]) -> bool {
     sent as usize == inputs.len()
 }
 
-fn modifiers_down() -> bool {
+pub fn modifiers_down() -> bool {
     [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN]
         .iter()
         // SAFETY: sem pré-condições.
@@ -184,6 +184,33 @@ fn type_text(window: HWND, text: &str) -> bool {
             return false;
         }
         std::thread::sleep(Duration::from_millis(pause));
+    }
+    true
+}
+
+/// Apaga `erase` caracteres antes do cursor e digita `add`.
+pub fn replace(window: HWND, erase: usize, add: &str, first: bool) -> bool {
+    let none = KEYBD_EVENT_FLAGS(0);
+    let mut left = erase;
+    while left > 0 {
+        let n = left.min(BATCH);
+        let keys: Vec<INPUT> = (0..n)
+            .flat_map(|_| [key(VK_BACK, 0, none), key(VK_BACK, 0, KEYEVENTF_KEYUP)])
+            .collect();
+        if !foreground_is(window) || !send(&keys) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+        left -= n;
+    }
+    if first {
+        return type_text(window, add);
+    }
+    for batch in batches(add, BATCH) {
+        if !foreground_is(window) || !type_units(&batch) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
     }
     true
 }
